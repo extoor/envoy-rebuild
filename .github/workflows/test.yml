@@ -37,13 +37,18 @@ jobs:
         run: |
           set -euo pipefail
           . ./release.env
+          # the image runs as 65532, which cannot enter the runner's work directory: config in a readable temp dir
+          conf=$(mktemp -d)
+          cp test/containerd-readonly.yaml "$conf/envoy.yaml"
+          chmod 755 "$conf"
+          chmod 644 "$conf/envoy.yaml"
           test "$(docker image inspect -f '{{.Config.User}}' envoy:scan)" = 65532:65532
           docker run --rm envoy:scan --version | tee /dev/stderr | grep -q "/$ENVOY_VERSION/"
           if docker run --rm --entrypoint sh envoy:scan -c true 2>/dev/null; then
             echo "a shell is in the image"; exit 1
           fi
-          docker run --rm --network none -v "$PWD/test:/test:ro" envoy:scan \
-            --mode validate -c /test/containerd-readonly.yaml
+          docker run --rm --network none -v "$conf/envoy.yaml:/etc/envoy/envoy.yaml:ro" envoy:scan \
+            --mode validate -c /etc/envoy/envoy.yaml 2>&1 | tee /dev/stderr | grep -q "configuration '/etc/envoy/envoy.yaml' OK"
       - name: Read-only containerd proxy (allowed calls pass, others are refused)
         run: |
           set -euo pipefail
@@ -51,14 +56,19 @@ jobs:
           sock=/run/containerd/containerd.sock
           sudo test -S "$sock"
           dir=$(mktemp -d)
+          conf=$(mktemp -d)
+          cp test/containerd-readonly.yaml "$conf/envoy.yaml"
+          chmod 755 "$conf"
+          chmod 644 "$conf/envoy.yaml"
           sudo chown 65532:65532 "$dir"
           sudo chmod 700 "$dir"
           docker run -d --name proxy --user 65532:65532 --group-add "$(stat -c %g "$sock")" \
             --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --memory 64m --pids-limit 64 \
-            -v "$sock:$sock:ro" -v "$PWD/test/containerd-readonly.yaml:/etc/envoy/envoy.yaml:ro" -v "$dir:/socket" \
+            -v "$sock:$sock:ro" -v "$conf/envoy.yaml:/etc/envoy/envoy.yaml:ro" -v "$dir:/socket" \
             envoy:scan -c /etc/envoy/envoy.yaml --disable-hot-restart --concurrency 1 --log-level warn
           for _ in $(seq 1 30); do sudo test -S "$dir/containerd.sock" && break; sleep 1; done
+          sudo test -S "$dir/containerd.sock" || { docker logs proxy; exit 1; }
           p=(sudo ctr --address "$dir/containerd.sock")
           id=$(docker inspect -f '{{.Id}}' proxy)
           fail=0
