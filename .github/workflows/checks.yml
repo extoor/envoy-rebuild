@@ -1,0 +1,55 @@
+# Repository checks: secrets in the whole history (gitleaks), the workflows (actionlint), that release.env matches the
+# Envoy image of Dockerfile, and that the top CHANGELOG entry is the release tag of release.env.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: gitleaks (whole history)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git /repo --log-opts=--all --no-banner --redact --verbose
+
+  lint:
+    name: actionlint, release.env, changelog
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+      - name: release.env matches the Envoy image of Dockerfile
+        run: |
+          . ./release.env
+          from=$(grep -m1 -oE '^FROM docker.io/envoyproxy/envoy:distroless-v[0-9.]+@sha256:[0-9a-f]{64} AS upstream$' Dockerfile)
+          echo "release.env: $ENVOY_VERSION, Dockerfile: $from"
+          grep -q ":distroless-v$ENVOY_VERSION@" <<<"$from"
+      - name: CHANGELOG starts with the release tag of release.env
+        run: |
+          . ./release.env
+          tag="$ENVOY_VERSION-sec"
+          [ "$REVISION" = 1 ] || tag="$tag-r$REVISION"
+          top=$(grep -m1 -oE '^## [^ ]+' CHANGELOG.md | cut -c4-)
+          echo "release.env: $tag, CHANGELOG: $top"
+          test "$top" = "$tag"

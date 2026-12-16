@@ -1,0 +1,15 @@
+# Base image digest (Dockerfile, second FROM) daily, GitHub Actions weekly. New Envoy releases are not taken by
+# Dependabot (the version is also in release.env and CHANGELOG): .github/workflows/upstream.yml reports them.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: daily
+    ignore:
+      - dependency-name: envoyproxy/envoy
+      - dependency-name: docker.io/envoyproxy/envoy
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

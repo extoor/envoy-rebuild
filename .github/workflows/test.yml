@@ -1,0 +1,86 @@
+# Reusable test of the image (called by image.yml): build for linux/amd64 into the runner's Docker, scan it with trivy
+# (any HIGH or CRITICAL finding fails), check user, version and that there is no shell, then run it the way it is
+# deployed (read-only, non-root, no capabilities, no network) as the read-only containerd proxy of
+# test/containerd-readonly.yaml against the runner's containerd: allowed calls pass, every other one is refused.
+# Nothing is pushed here.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: envoy:scan
+      - name: trivy (HIGH, CRITICAL, fixed or not)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret --no-progress envoy:scan
+      - name: User, version, no shell
+        run: |
+          set -euo pipefail
+          . ./release.env
+          test "$(docker image inspect -f '{{.Config.User}}' envoy:scan)" = 65532:65532
+          docker run --rm envoy:scan --version | tee /dev/stderr | grep -q "/$ENVOY_VERSION/"
+          if docker run --rm --entrypoint sh envoy:scan -c true 2>/dev/null; then
+            echo "a shell is in the image"; exit 1
+          fi
+          docker run --rm --network none -v "$PWD/test:/test:ro" envoy:scan \
+            --mode validate -c /test/containerd-readonly.yaml
+      - name: Read-only containerd proxy (allowed calls pass, others are refused)
+        run: |
+          set -euo pipefail
+          command -v ctr
+          sock=/run/containerd/containerd.sock
+          sudo test -S "$sock"
+          dir=$(mktemp -d)
+          sudo chown 65532:65532 "$dir"
+          sudo chmod 700 "$dir"
+          docker run -d --name proxy --user 65532:65532 --group-add "$(stat -c %g "$sock")" \
+            --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 64m --pids-limit 64 \
+            -v "$sock:$sock:ro" -v "$PWD/test/containerd-readonly.yaml:/etc/envoy/envoy.yaml:ro" -v "$dir:/socket" \
+            envoy:scan -c /etc/envoy/envoy.yaml --disable-hot-restart --concurrency 1 --log-level warn
+          for _ in $(seq 1 30); do sudo test -S "$dir/containerd.sock" && break; sleep 1; done
+          p=(sudo ctr --address "$dir/containerd.sock")
+          id=$(docker inspect -f '{{.Id}}' proxy)
+          fail=0
+          ok()   { if "$@" >/dev/null 2>&1; then echo "pass:    $*"; else echo "FAIL (refused): $*"; fail=1; fi; }
+          deny() { if out=$("$@" 2>&1); then echo "FAIL (passed): $*"; fail=1;
+                   elif grep -q 'RBAC: access denied' <<<"$out"; then echo "refused: $*";
+                   else echo "FAIL (other error): $* -> $out"; fail=1; fi; }
+          # ctr version also asks Introspection/Server (refused, exit 1): the server's own version must be printed
+          out=$("${p[@]}" version 2>&1 || true)
+          if grep -A1 '^Server:' <<<"$out" | grep -q 'Version:'; then echo "pass:    ctr version (server)";
+          else echo "FAIL (refused): ctr version"; fail=1; fi
+          ok   "${p[@]}" -n moby containers info "$id"
+          deny "${p[@]}" -n moby containers list
+          deny "${p[@]}" -n default containers list
+          deny "${p[@]}" -n moby images list
+          deny "${p[@]}" -n moby tasks list
+          deny "${p[@]}" -n moby snapshots list
+          deny "${p[@]}" -n moby containers label "$id" test=1
+          deny "${p[@]}" namespaces list
+          echo "--- access log"
+          docker logs proxy 2>&1 | grep -v '^\[' || true
+          test "$(stat -c %a "$dir")" = 700
+          test "$(sudo stat -c '%a %u' "$dir/containerd.sock")" = '600 65532'
+          docker rm -f proxy
+          exit "$fail"
